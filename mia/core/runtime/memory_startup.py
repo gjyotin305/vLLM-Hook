@@ -19,7 +19,8 @@ _INITIALIZING = ContextVar('mia_initializing_worker', default=None)
 _LOG = init_logger(__name__)
 _KINDS = {'mia.workers.hs_capture_worker.HSCaptureWorker': 'hidden_states',
           'mia.workers.qk_capture_worker.QKCaptureWorker': 'qk',
-          'mia.workers.steer_worker.SteerWorker': 'steer'}
+          'mia.workers.steer_worker.SteerWorker': 'steer',
+          'mia.workers.jlens_worker.JLensWorker': 'hidden_states'}
 _GIB = 1 << 30
 _OOM_ASK = re.compile(r'Tried to allocate ([\d.]+) (bytes|KiB|MiB|GiB)')
 _UNITS = {'bytes': 1, 'KiB': 1 << 10, 'MiB': 1 << 20, 'GiB': 1 << 30}
@@ -169,7 +170,11 @@ def install_memory_startup_patch(module=None, *, version=None) -> None:
         from vllm.v1.worker import gpu_worker as module
         version = vllm.__version__
     if str(version).split('+', 1)[0] != '0.32.0':
-        raise MiaConfigurationError(f'MIA outside-buffer startup requires vLLM 0.32.0, got {version}')
+        if os.environ.get('MIA_ALLOW_UNTESTED_VLLM') != '1':
+            raise MiaConfigurationError(
+                f'MIA outside-buffer startup requires vLLM 0.32.0, got {version}. '
+                'MIA_ALLOW_UNTESTED_VLLM=1 lets it try anyway (this patch is only validated on 0.32.0).')
+        _LOG.warning('MIA_ALLOW_UNTESTED_VLLM=1: patching vLLM %s startup memory; validated on 0.32.0 only', version)
     if getattr(module, '_mia_memory_startup_patched', False):
         return
     if not callable(getattr(module, 'request_memory', None)):
