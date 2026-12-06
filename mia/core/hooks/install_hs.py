@@ -30,6 +30,7 @@ from mia.core.hooks.install import (
     install_prepare_inputs_routing,
     predict_capture_write_shape,
 )
+from mia.core.runtime.model_backend import refuse_transformers_backend
 from mia.errors import MiaConfigurationError, MiaSizingError
 from mia.core.runner import StepView
 from mia.workers._common import iter_matched_modules
@@ -125,6 +126,8 @@ def install_hs_hosts(worker) -> Optional[HostRegistry]:
     if model is None:
         print("[graph/install_hs] no model on model_runner; skip HS host install")
         return None
+
+    refuse_transformers_backend(model, "HS graph install")
 
     refuse_pipeline_parallel(getattr(worker.parallel_config, "pipeline_parallel_size", 1),
                              "HS graph install")

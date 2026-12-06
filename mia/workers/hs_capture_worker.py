@@ -130,6 +130,8 @@ class HSCaptureWorker:
         self.hs_mode = "last_token"
 
         # lazy: keep mia.core.runtime out of import mia
+        from mia.core.runtime.model_backend import refuse_transformers_backend
+        refuse_transformers_backend(model, "HS install_hooks")
         from mia.core.runtime.tp_shard import refuse_pipeline_parallel, resolve_tp_coords
         refuse_pipeline_parallel(getattr(self.parallel_config, "pipeline_parallel_size", 1),
                                  "HS install_hooks")
