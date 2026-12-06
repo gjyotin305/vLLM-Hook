@@ -9,6 +9,10 @@ class MiaConfigurationError(MiaRefusal, RuntimeError):
     """A configuration MIA does not support, detected at config or install time."""
 
 
+class MiaRequestError(MiaRefusal, ValueError):
+    """A request MIA refuses because of what it asks for: a ValueError, so vLLM answers HTTP 400, not 500."""
+
+
 class MiaSizingError(MiaRefusal, ValueError):
     """A capture aperture that cannot be sized as asked."""
 

@@ -5,6 +5,7 @@ from mia.client import MiaClient
 from mia.workers.qk_capture_worker import QKCaptureWorker
 from mia.workers.steer_worker import SteerWorker
 from mia.workers.hs_capture_worker import HSCaptureWorker
+from mia.workers.jlens_worker import JLensWorker
 from mia.analyzers.attention_tracker_analyzer import AttntrackerAnalyzer
 from mia.analyzers.core_reranker_analyzer import CorerAnalyzer
 from mia.analyzers.hidden_states_analyzer import HiddenStatesAnalyzer
@@ -19,6 +20,7 @@ def register_plugins():
     PluginRegistry.register_worker("capture_qk",       QKCaptureWorker)
     PluginRegistry.register_worker("steer",      SteerWorker)
     PluginRegistry.register_worker("capture_hs", HSCaptureWorker)
+    PluginRegistry.register_worker("jlens", JLensWorker)
 
     PluginRegistry.register_analyzer("attnlink",              AttnLinkAnalyzer)
     PluginRegistry.register_analyzer("attn_tracker",          AttntrackerAnalyzer)
@@ -35,6 +37,7 @@ __all__ = [
     "QKCaptureWorker",
     "SteerWorker",
     "HSCaptureWorker",
+    "JLensWorker",
     "AttntrackerAnalyzer",
     "AttnLinkAnalyzer",
     "CorerAnalyzer",

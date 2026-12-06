@@ -10,7 +10,7 @@ from urllib.parse import unquote
 
 import vllm.envs as envs
 
-from . import run_artifact
+from . import jlens_route, run_artifact
 from mia.core.aperture.aperture_gather import (DELIVERY_HARD_CAP_S, DeliveryTimeoutError, GatherError,
                               NoDeliveryError, delivered_dirs, delivery_base, delivery_root,
                               delivery_timeout_s, discover_delivery_ranks, drop_delivered_dirs,
@@ -234,8 +234,9 @@ def sample_keys(key: str, n: int) -> List[str]:
     return [key] if int(n) <= 1 else [f"{j}_{key}" for j in range(int(n))]
 
 
-def _encode(samples, keys, names, config) -> bytes:
-    return encode_delivery(samples, keys=keys, names=names, config=config)
+def _encode(samples, keys, names, config, extra_tensors=None, jlens=None) -> bytes:
+    return encode_delivery(samples, keys=keys, names=names, config=config,
+                           extra_tensors=extra_tensors, jlens=jlens)
 
 
 def build_router():
@@ -274,11 +275,20 @@ def build_router():
                 return JSONResponse({"error": "Q/K deliveries are read from save_to_disk runs or "
                                               "the response body, not this route"},
                                     status_code=404)
+            spec = jlens_route.peek(sample_keys(key, n)) if key else None
+            if spec is not None:        # the server knows what this request captured: the lens layers, the final one
+                lay = None if spec["capture"] is True else list(spec["capture"])
             keys, samples = await await_delivery(ext, n, lay, timeout_s=timeout_s,
                                                  run_ids=run_filter(info),
                                                  keys=sample_keys(key, n) if key else None)
+            if spec is None:
+                spec = jlens_route.peek(keys)
+            extra_t, jmeta = None, None
+            if spec is not None:
+                samples, extra_t, jmeta = await jlens_route.apply(request.app.state.engine_client,
+                                                                  samples, spec)
             data = await loop.run_in_executor(_READ_POOL, _encode, samples, keys,
-                                              info["names"], info["config"])
+                                              info["names"], info["config"], extra_t, jmeta)
         except AmbiguousDelivery as e:
             logger.warning("mia delivered read %r: %s: %s", rid, e, e.names)
             return JSONResponse({"error": "ambiguous: more than one delivery matches this id"},
@@ -287,6 +297,9 @@ def build_router():
             why = "; ".join(sorted({str(v) for v in (e.missing or {}).values()})) or "not delivered"
             logger.warning("mia delivered read timed out: %s; %s", e, why)
             return JSONResponse({"error": f"delivery for {rid!r} not ready"}, status_code=504)
+        except jlens_route.JLensError as e:
+            logger.error("mia delivered read %r: %s", rid, e)
+            return JSONResponse({"error": str(e)}, status_code=502)
         except (GatherError, OSError) as e:
             logger.error("mia delivered read %r failed: %s", rid, e)
             return JSONResponse({"error": "delivery for this id is unreadable"},
@@ -300,6 +313,7 @@ def build_router():
             yield b""      # returns once uvicorn's write buffer is below its high-water mark
             if not await request.is_disconnected():     # a client lost by then keeps the delivery
                 _send_drop(ext, keys)
+                jlens_route.forget(keys)
 
         return StreamingResponse(body(), media_type="application/octet-stream",
                                  headers={"content-length": str(len(data))})

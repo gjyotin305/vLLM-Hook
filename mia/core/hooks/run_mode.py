@@ -8,8 +8,15 @@ from mia.errors import MiaConfigurationError, MiaRefusal
 GRAPH_ENV = "MIA_ALLOW_CUDAGRAPH"
 WORKER_ENV = "MIA_WORKER"
 
-MIA_WORKER_VALUES = ("hidden_states", "qk", "steer")
+MIA_WORKER_VALUES = ("hidden_states", "qk", "steer", "jlens")
 DEFAULT_MIA_WORKER = "hidden_states"
+# Values that are a variant of another worker kind: same capture, same sizing, a different worker class.
+WORKER_VARIANT_OF = {"jlens": "hidden_states"}
+
+
+def worker_base_kind(value):
+    """The capture kind behind a MIA_WORKER value ('jlens' is hidden-state capture plus a lens)."""
+    return WORKER_VARIANT_OF.get(value, value)
 
 
 class UnknownMiaWorkerError(MiaRefusal, ValueError):
@@ -50,4 +57,5 @@ def capture_mode_from_env(env: Mapping[str, str]) -> Optional[bool]:
 
 
 __all__ = ["DEFAULT_MIA_WORKER", "GRAPH_ENV", "MIA_WORKER_VALUES", "UnknownMiaWorkerError",
-           "WORKER_ENV", "capture_mode_from_env", "parse_mia_worker_env"]
+           "WORKER_ENV", "WORKER_VARIANT_OF", "capture_mode_from_env", "parse_mia_worker_env",
+           "worker_base_kind"]

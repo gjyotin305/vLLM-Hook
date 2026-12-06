@@ -41,7 +41,7 @@ from vllm.v1.engine.core_client import InprocClient
 
 from mia import register_plugins
 from mia._profiler import PROF
-from mia.errors import MiaConfigurationError, MiaDeliveryError
+from mia.errors import MiaConfigurationError, MiaDeliveryError, MiaRequestError
 from mia.core.aperture import aperture_gather as ag
 from mia.core.delivery import (
     delivery_selector as ds,
@@ -77,11 +77,12 @@ from mia.core.delivery.delivery_route import (
     route_enabled,
     run_filter,
 )
+from mia.core.delivery import jlens_route
 from mia.core.delivery.delivery_router import RouteDecision, decide_route
 from mia.core.delivery.delivery_selector import DP_SIZE_ENV, STAMP_ENV
 from mia.core.aperture.aperture_reader import load_qk_aperture_tp
 from mia.core.delivery.run_artifact import artifact_wait_s
-from mia.core.hooks.run_mode import DEFAULT_MIA_WORKER, capture_mode_from_env, parse_mia_worker_env
+from mia.core.hooks.run_mode import DEFAULT_MIA_WORKER, capture_mode_from_env, parse_mia_worker_env, worker_base_kind
 from mia.core.hooks.run_mode import MIA_WORKER_VALUES, UnknownMiaWorkerError  # noqa: F401  (re-exported)
 from mia.core.runtime.memory_plan import safe_token_cap
 from mia.core.runtime.tp_shard import (
@@ -141,12 +142,15 @@ _ADDED_IDS: contextvars.ContextVar = contextvars.ContextVar("mia_added_ids", def
 _WORKER_EXT_HS = "mia.workers.hs_capture_worker.HSCaptureWorker"
 _WORKER_EXT_QK = "mia.workers.qk_capture_worker.QKCaptureWorker"
 _WORKER_EXT_STEER = "mia.workers.steer_worker.SteerWorker"
+_WORKER_EXT_JLENS = "mia.workers.jlens_worker.JLensWorker"
 
 _WORKER_EXT_BY_KIND = {
     "hidden_states": _WORKER_EXT_HS,
     "qk": _WORKER_EXT_QK,
     "steer": _WORKER_EXT_STEER,
 }
+# MIA_WORKER values -> worker class. "jlens" is a hidden_states variant: one kind everywhere else.
+_WORKER_EXT_BY_ENV = {**_WORKER_EXT_BY_KIND, "jlens": _WORKER_EXT_JLENS}
 
 
 class MiaWorkerConflictError(MiaConfigurationError):
@@ -157,6 +161,8 @@ def _kind_from_extension(worker_ext):
     s = worker_ext if isinstance(worker_ext, str) else getattr(
         worker_ext, "__name__", str(worker_ext))
     sl = s.lower()
+    if _WORKER_EXT_JLENS.lower() in sl or "jlensworker" in sl:
+        return "hidden_states"
     for kind, dotted in _WORKER_EXT_BY_KIND.items():
         if dotted.lower() in sl or dotted.rsplit(".", 1)[-1].lower() in sl:
             return kind
@@ -1028,7 +1034,7 @@ def _note_vllm_version() -> None:
 
 
 def _worker_kind(worker_ext) -> str:
-    env_w = parse_mia_worker_env(os.environ.get("MIA_WORKER"))
+    env_w = worker_base_kind(parse_mia_worker_env(os.environ.get("MIA_WORKER")))
     cls_kind = _kind_from_extension(worker_ext)
     if env_w is not None:
         if cls_kind is not None and cls_kind != env_w:
@@ -1415,7 +1421,7 @@ def _capture_mode_line(mode: CaptureMode, engine_args, cg_explicit: bool = False
 def _patched_create_engine_config(self, *args, **kwargs):
     if not self.worker_extension_cls:
         worker_type = parse_mia_worker_env(os.environ.get("MIA_WORKER")) or DEFAULT_MIA_WORKER
-        self.worker_extension_cls = _WORKER_EXT_BY_KIND[worker_type]
+        self.worker_extension_cls = _WORKER_EXT_BY_ENV[worker_type]
     _wkind = _worker_kind(self.worker_extension_cls)
 
     if os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == "0":
@@ -1884,6 +1890,25 @@ def _engine_tp_size(engine) -> int:
     return tp
 
 
+async def _prepare_jlens(engine, extra: dict) -> None:
+    """Check ``output_jlens`` and widen the capture to what the lens needs (the lens layers and the final layer).
+
+    ``extra['output_jlens']`` becomes the checked spec; ``output_hidden_states`` becomes the capture list. The raw rows
+    sent back are still only the layers the request named in ``output_hidden_states`` (kept in the spec).
+    """
+    if not jlens_route.engine_has_jlens(engine):
+        raise MiaRequestError(
+            "output_jlens needs a server started with MIA_WORKER=jlens and MIA_JLENS=<lens file>; this one was not.")
+    if extra.get("save_to_disk") or extra.get("output_qk") is not None or extra.get("steer"):
+        raise MiaRequestError(
+            "output_jlens works with the served read route only: not with save_to_disk, output_qk or steer.")
+    info = await jlens_route.engine_lens_info(engine)
+    spec, capture = jlens_route.normalize(extra["output_jlens"], extra.get("output_hidden_states"), info)
+    extra["output_jlens"] = spec
+    extra["output_hidden_states"] = capture
+    extra["save_to_disk"] = False        # explicit: the size-based auto route to disk would skip the lens
+
+
 def _refuse_unsupported_tp_request(engine, extra) -> None:
     if not isinstance(extra, dict) or extra.get("qk_capture") != "score":
         return
@@ -2052,7 +2077,7 @@ async def _patched_generate(
         effective_params = prompt.sampling_params
 
     extra = dict(effective_params.extra_args or {})
-    for _k in ("output_qk", "output_hidden_states", "steer"):
+    for _k in ("output_qk", "output_hidden_states", "steer", "output_jlens"):
         if isinstance(extra.get(_k), str):
             try:
                 _decoded = _json.loads(extra[_k])
@@ -2066,6 +2091,8 @@ async def _patched_generate(
             if _k == "output_qk" and isinstance(_decoded, dict):
                 _decoded = {int(k): v for k, v in _decoded.items()}
             extra[_k] = _decoded
+    if extra.get("output_jlens") is not None:
+        await _prepare_jlens(self, extra)
     effective_params.extra_args = extra
 
     wants_hs = extra.get("output_hidden_states") is not None
@@ -2257,6 +2284,12 @@ async def _patched_generate(
                 if _hybrid and not _hs_ask_is_empty(extra, _hs_num_layers(self)):
                     _mark = _hybrid_marker(output, extra, _explicit_std, _gen_counts, _nonce,
                                            _added[0] if _added else None, _cached_counts)
+                    if extra.get("output_jlens") is not None:
+                        if not _added:
+                            raise MiaDeliveryError(f"jlens request {request_id!r}: the engine's request id was not "
+                                                   f"captured, so its delivery cannot be found")
+                        jlens_route.register(_sample_keys(_added[0], _mark["n"]), extra["output_jlens"])
+                        _mark["jlens"] = extra["output_jlens"]
                     if route_enabled():
                         output.mia = _mark
                     if _explicit_std:

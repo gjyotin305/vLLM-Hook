@@ -467,12 +467,18 @@ def match_keys(names, ext: str, n: int, *, suffix: bool = True) -> Dict[int, str
 
 
 def encode_delivery(samples: List[Dict[int, Any]], *, keys: List[str],
-                    names: Dict[int, str], config: dict) -> bytes:
+                    names: Dict[int, str], config: dict, extra_tensors: Optional[Dict[str, Any]] = None,
+                    jlens: Optional[dict] = None) -> bytes:
+    """``extra_tensors`` (jlens readouts, wire names ``{j}/{L}/<what>``) and ``jlens`` (their metadata) are added as is."""
     tensors = {f"{j}/{int(L)}": t.contiguous() for j, s in enumerate(samples)
                for L, t in s.items()}
+    for name, t in (extra_tensors or {}).items():
+        tensors[name] = t.contiguous()
     meta = {"format": WIRE_FORMAT, "keys": json.dumps(list(keys)),
             "names": json.dumps({str(int(L)): str(v) for L, v in names.items()}),
             "config": json.dumps(dict(config))}
+    if jlens is not None:
+        meta["jlens"] = json.dumps(jlens)
     return save(tensors, metadata=meta)
 
 
@@ -487,7 +493,10 @@ def decode_delivery(data: bytes):
     config = json.loads(meta["config"])
     samples: List[Dict[int, Any]] = [{} for _ in keys]
     for name, t in load(data).items():
-        j, L = name.split("/")
+        parts = name.split("/")
+        if len(parts) != 2:          # a jlens readout ({j}/{L}/lens_*): not a captured layer
+            continue
+        j, L = parts
         samples[int(j)][int(L)] = t
     return samples, keys, names, config
 
