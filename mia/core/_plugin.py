@@ -1908,6 +1908,12 @@ async def _prepare_jlens(engine, extra: dict) -> None:
     extra["output_jlens"] = spec
     extra["output_hidden_states"] = capture
     extra["save_to_disk"] = False        # explicit: the size-based auto route to disk would skip the lens
+    # the lens is applied on the graph delivery route only (jlens_route); anywhere else the request would come back
+    # with raw rows and no lens, so refuse it here instead
+    if not _hybrid_serves(extra, True, False, False, engine):
+        raise MiaRequestError(
+            "output_jlens needs the CUDA-graph delivery route: this server runs eager (enforce_eager / ENFORCE_EAGER=1) "
+            "or uses a delivery that skips it (sink 'drop', profiling). Serve with CUDA graphs to read a lens out.")
 
 
 def _refuse_unsupported_tp_request(engine, extra) -> None:
