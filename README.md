@@ -264,6 +264,7 @@ For the full list of use cases see [`docs/use_cases/`](docs/use_cases/README.md)
 | Science Hallucination Detector | `python examples/demo_scihal.py` |
 | H-Node Hallucination Detector | `python examples/demo_halludetect.py` |
 | AttnLink-U (schema linking) | `python examples/demo_attnlink.py` |
+| Jacobian lens, served (what each layer predicts) | [`examples/jlens/README.md`](examples/jlens/README.md), `python examples/jlens/client_simple.py` |
 
 More demos (language steering, the server-only steering example, the capture-aperture checks,
 long decodes): [examples/README.md](examples/README.md#7-running-the-included-demos).
