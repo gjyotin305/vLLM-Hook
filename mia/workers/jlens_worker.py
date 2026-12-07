@@ -49,14 +49,20 @@ def resolve_lens_path(spec: str, revision: Optional[str] = None) -> str:
 def find_final_norm(model) -> torch.nn.Module:
     """The module applied to the last block's output before the LM head.
 
-    Looks for a norm whose name is one of the usual ones and that is not inside the decoder stack; if there are several
-    candidates it takes the shallowest, and refuses when two share that depth (it will not guess).
+    Looks for a norm whose name is one of the usual ones and that is not inside the decoder stack. A norm that sits next
+    to the decoder layer list (its parent also holds ``layers``) wins, so a vision tower's norm cannot tie with the
+    language model's (Qwen3.8, Inkling-2). Otherwise it takes the shallowest, and refuses when two share that depth (it
+    will not guess).
     """
     cands = [(n, m) for n, m in model.named_modules() if _NORM_NAME.search(n) and not _LAYER_STACK.search(n)]
     if not cands:
         raise MiaConfigurationError(
             f"jlens: no final norm found in {type(model).__name__} (looked for names ending in norm, ln_f, "
             f"final_layernorm, final_layer_norm, final_norm outside the decoder stack).")
+    mods = dict(model.named_modules())
+    beside_layers = [(n, m) for n, m in cands
+                     if isinstance(getattr(mods.get(n.rpartition(".")[0]), "layers", None), torch.nn.ModuleList)]
+    cands = beside_layers or cands
     depth = min(n.count(".") for n, _ in cands)
     best = [(n, m) for n, m in cands if n.count(".") == depth]
     if len(best) > 1:
@@ -72,6 +78,56 @@ def load_lens_file(path: str) -> dict:
         if key not in raw:
             raise MiaConfigurationError(f"jlens: {path} is not a lens file (no {key!r}; keys {sorted(raw)})")
     return raw
+
+
+LOOP_ADAPTER = "inkling2_loop"                    # lens provenance of a lens fitted per layer visit (workspace/lenskit.py)
+LOOP_CAPTURE_POINT = "attn_res_partial_state"
+
+
+def check_lens_fits(raw: dict, text_cfg, source: str) -> int:
+    """Refuse a lens that was not fitted on this model's layers; return the number of MIA layers it reads out against.
+
+    An ordinary model: ``num_hidden_layers``. A looped model (Inkling-2): one layer per visit plus the final mix, which is
+    the lens target, so the final mix must be captured (``MIA_HS_FINAL_MIX=1``) and the lens must have been fitted per
+    visit in the same order (its ``provenance`` says so).
+    """
+    from mia.core.runtime.stream_layout import FINAL_MIX_ENV, effective_layers, final_mix_enabled, layer_meta
+    d_model = int(text_cfg.hidden_size)
+    if int(raw["d_model"]) != d_model:
+        raise MiaConfigurationError(
+            f"jlens: lens {source!r} has d_model {raw['d_model']}, this model has hidden_size {d_model}; "
+            f"it was fitted on a different model.")
+    prov = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else {}
+    meta = layer_meta(text_cfg)
+    if meta is None:
+        if prov.get("adapter") == LOOP_ADAPTER:
+            raise MiaConfigurationError(
+                f"jlens: lens {source!r} was fitted per layer visit of a looped model ({LOOP_ADAPTER}); this model "
+                f"has no layer loop.")
+    else:
+        if not final_mix_enabled():
+            raise MiaConfigurationError(
+                f"jlens: on a looped model the lens reads out through the final mix (the last MIA layer), which is "
+                f"captured only with {FINAL_MIX_ENV}=1 at server start.")
+        order = [layer for layer, _ in meta if layer is not None]
+        want = {"adapter": LOOP_ADAPTER, "capture_point": LOOP_CAPTURE_POINT, "visit_order": order}
+        bad = {k: prov.get(k) for k, v in want.items() if prov.get(k) != v}
+        if bad:
+            raise MiaConfigurationError(
+                f"jlens: lens {source!r} was not fitted on this looped model's layer visits: provenance has {bad}, "
+                f"this model needs adapter {LOOP_ADAPTER!r}, capture_point {LOOP_CAPTURE_POINT!r} and visit order "
+                f"{order}.")
+        if prov.get("target_layer") is not None and int(prov["target_layer"]) != len(order):
+            raise MiaConfigurationError(
+                f"jlens: lens {source!r} targets layer {prov['target_layer']}, this model's final mix is layer "
+                f"{len(order)} (0-based visit count).")
+    n_layers = effective_layers(text_cfg)
+    too_deep = [int(l) for l in raw["J"] if int(l) >= n_layers - 1]
+    if too_deep:   # the last MIA layer is the final basis, so a map for it means the lens belongs to a deeper model
+        raise MiaConfigurationError(
+            f"jlens: lens {source!r} has maps for blocks {sorted(too_deep)} but this model has {n_layers} layers; "
+            f"it was fitted on a different model.")
+    return n_layers
 
 
 class JLensWorker(HSCaptureWorker):
@@ -117,21 +173,12 @@ class JLensWorker(HSCaptureWorker):
                 f"MIA_WORKER=jlens does not support models with {streams_per_token(text_cfg)} residual streams per token yet: "
                 "the lens is trained on one stream and needs the model's own collapse of the streams first.")
         d_model = int(text_cfg.hidden_size)
-        n_layers = int(text_cfg.num_hidden_layers)
         path = resolve_lens_path(spec, os.environ.get(JLENS_REVISION_ENV))
         raw = load_lens_file(path)
-        if int(raw["d_model"]) != d_model:
-            raise MiaConfigurationError(
-                f"jlens: lens {spec!r} has d_model {raw['d_model']}, this model has hidden_size {d_model}; "
-                f"it was fitted on a different model.")
+        n_layers = check_lens_fits(raw, text_cfg, spec)
         norm = find_final_norm(model)
         device = next(model.parameters()).device
         J = {int(l): j.to(device) for l, j in raw["J"].items()}
-        too_deep = [l for l in J if l >= n_layers - 1]
-        if too_deep:   # block n-1 is the final basis, so a map for it means the lens belongs to a deeper model
-            raise MiaConfigurationError(
-                f"jlens: lens {spec!r} has maps for blocks {sorted(too_deep)} but this model has {n_layers} layers; "
-                f"it was fitted on a different model.")
         prov = raw.get("provenance")
         self._jlens = {"J": J, "n_layers": n_layers, "d_model": d_model, "norm": norm, "device": device,
                        "source": spec, "n_prompts": raw.get("n_prompts"),
