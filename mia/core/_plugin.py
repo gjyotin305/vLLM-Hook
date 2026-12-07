@@ -78,7 +78,7 @@ from mia.core.delivery.delivery_route import (
     run_filter,
 )
 from mia.core.delivery import jlens_route
-from mia.core.runtime.stream_layout import capture_width
+from mia.core.runtime.stream_layout import capture_width, effective_layers
 from mia.core.delivery.delivery_router import RouteDecision, decide_route
 from mia.core.delivery.delivery_selector import DP_SIZE_ENV, STAMP_ENV
 from mia.core.aperture.aperture_reader import load_qk_aperture_tp
@@ -1590,7 +1590,7 @@ def _hs_num_layers(engine) -> int | None:
         return cached
     n = None
     try:
-        n = int(getattr(engine.model_config.hf_text_config, "num_hidden_layers"))
+        n = effective_layers(engine.model_config.hf_text_config)
     except Exception:  # noqa: BLE001
         n = None
     try:

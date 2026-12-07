@@ -116,6 +116,9 @@ class HSCaptureWorker:
         def prepare_inputs(*args, **kwargs):
             input_batch = original_prepare(*args, **kwargs)
             self._step = step_view(runner, input_batch, stash)
+            # the per-layer hooks resolve the batch once per step, keyed by id(attn_metadata); a new step's metadata can
+            # reuse a freed object's id, so forget the last step's resolution here or its rows land under old requests
+            self._batch_cache_key = None
             return input_batch
 
         runner.prepare_inputs = prepare_inputs
@@ -132,7 +135,8 @@ class HSCaptureWorker:
         # lazy: keep mia.core.runtime out of import mia
         from mia.core.runtime.model_backend import refuse_transformers_backend
         refuse_transformers_backend(model, "HS install_hooks")
-        from mia.core.runtime.stream_layout import capture_width, layer_state_fn, require_adapter_for_streams
+        from mia.core.runtime.stream_layout import (
+            capture_width, effective_layers, layer_meta, layer_state_fn, require_adapter_for_streams)
         from mia.core.runtime.tp_shard import refuse_pipeline_parallel, resolve_tp_coords
         refuse_pipeline_parallel(getattr(self.parallel_config, "pipeline_parallel_size", 1),
                                  "HS install_hooks")
@@ -151,8 +155,10 @@ class HSCaptureWorker:
         cfg = model.config
         text_cfg = getattr(cfg, "text_config", cfg)
         hidden_size = capture_width(text_cfg)       # hidden_size x streams for hyper-connection models
-        num_layers = int(getattr(text_cfg, "num_hidden_layers", 0))
+        num_layers = effective_layers(text_cfg) if hasattr(text_cfg, "num_hidden_layers") else 0
         self._conf = {"hidden_size": hidden_size, "num_layers": num_layers}
+        if layer_meta(text_cfg) is not None:       # looped model: what each effective layer is
+            self._conf["layer_meta"] = [list(m) for m in layer_meta(text_cfg)]
 
         self._batch_cache_key = None
         self._batch_cache_entries = None
@@ -275,6 +281,20 @@ class HSCaptureWorker:
 
         self._hooks = []
         matched = []
+        if layer_meta(text_cfg) is not None:
+            # a looped model never calls its layers as modules: hook its trunk's _run_layer instead, once per visit
+            from mia.core.hooks.install_hs import _HS_CALLBACK_ATTR, _wrap_loop_class
+            from mia.core.runtime.stream_layout import loop_model_of, visit_table
+            loop_model = loop_model_of(model, _tp_size, "HS install_hooks")
+            loop_model._mia_hs_visit_of = visit_table(text_cfg)
+            setattr(loop_model, _HS_CALLBACK_ATTR,
+                    lambda visit, state: hs_hook(state, f"visit.{visit}", visit + 1, loop_model))
+            _wrap_loop_class(type(loop_model))
+            print(f"Installed eager hidden-state capture on {type(loop_model).__name__}._run_layer: "
+                  f"{effective_layers(text_cfg)} layers", flush=True)
+            return
+        from mia.core.runtime.stream_layout import refuse_unreachable_layers
+        refuse_unreachable_layers(model, "HS install_hooks")
         for name, module, layer_num in iter_matched_modules(model, match_layer):
             if not matched:
                 require_adapter_for_streams(text_cfg, type(module), "HS install_hooks")

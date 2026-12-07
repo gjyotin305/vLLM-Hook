@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -31,7 +32,9 @@ from mia.core.hooks.install import (
     predict_capture_write_shape,
 )
 from mia.core.runtime.model_backend import refuse_transformers_backend
-from mia.core.runtime.stream_layout import capture_width, layer_state_fn, require_adapter_for_streams
+from mia.core.runtime.stream_layout import (
+    capture_width, effective_layers, final_mix_enabled, layer_meta, layer_state_fn, loop_model_of, refuse_unreachable_layers,
+    require_adapter_for_streams, visit_table)
 from mia.errors import MiaConfigurationError, MiaSizingError
 from mia.core.runner import StepView
 from mia.workers._common import iter_matched_modules
@@ -49,6 +52,8 @@ logger = logging.getLogger(__name__)
 
 _WRAPPED_LAYER_CLASSES: Dict[type, Any] = {}
 _HS_HOST_ATTR = "_mia_hs_host"
+_HS_CALLBACK_ATTR = "_mia_hs_callback"           # on the loop trunk: eager path, fn(visit, state)
+_HS_SLOTS_ATTR = "_mia_hs_slots"             # on the loop trunk: {effective layer index: _VisitSlot}
 _capture_dbg = {"n": 0, "cap": 0}
 
 DEFAULT_HS_MODE = "last_token"
@@ -124,6 +129,67 @@ def _wrap_layer_class(cls: type) -> None:
     cls.forward = make_wrapped(orig_forward)
 
 
+class _VisitSlot:
+    """Stands in for a decoder layer when the model runs its layers more than once per token: one slot per effective
+    layer (a layer visit, or the final mix). It carries the capture host exactly as a layer module would, and the loop
+    model's wrapped ``_run_layer`` finds it by visit number."""
+
+    def __init__(self, loop_model, visit: int):
+        self.loop_model, self.visit = loop_model, visit
+
+
+def _capture_hs(h: torch.Tensor, buf: torch.Tensor, index: torch.Tensor) -> None:
+    torch.ops.mia.capture_hs(h, h, buf, index, 0)
+
+
+def _wrap_loop_class(cls: type) -> None:
+    """Wrap ``cls._run_layer`` (the looped Inkling-2 trunk): after each layer visit the new partial block state
+    ``stack[num_blocks]`` goes to that visit's slot; after the last visit also the un-normed final mix, the tensor vLLM
+    fuses into the final norm and never materializes."""
+    if cls in _WRAPPED_LAYER_CLASSES:
+        return
+    orig = cls._run_layer
+    _WRAPPED_LAYER_CLASSES[cls] = orig
+    attn_res = sys.modules[cls.__module__].attn_res
+
+    def _run_layer(self, i, pass_idx, stack, num_blocks, *args, **kwargs):
+        num_blocks, outputs = orig(self, i, pass_idx, stack, num_blocks, *args, **kwargs)
+        visit_of = getattr(self, "_mia_hs_visit_of", None)
+        if visit_of is None:                           # not installed on this instance
+            return num_blocks, outputs
+        slots = getattr(self, _HS_SLOTS_ATTR, None) or {}      # graph path: a capture host per effective layer
+        callback = getattr(self, _HS_CALLBACK_ATTR, None)      # eager path: fn(visit, state), the forward-hook worker
+        visit = visit_of[(i, pass_idx)]
+        host = getattr(slots.get(visit), _HS_HOST_ATTR, None)
+        if host is not None and host.do_capture:
+            _capture_hs(stack[num_blocks], host.hs_buf, host.capture_index)
+        if callback is not None:
+            callback(visit, stack[num_blocks])
+        n_visits = len(visit_of)
+        if visit == n_visits - 1:                      # the last visit; the final mix, if enabled, comes after it
+            host = getattr(slots.get(n_visits), _HS_HOST_ATTR, None)
+            graph_wants = host is not None and host.do_capture
+            eager_wants = callback is not None and final_mix_enabled()
+            if graph_wants or eager_wants:
+                mix = attn_res(stack[:num_blocks], stack[num_blocks], None, self.attn_res.output_query,
+                               None, 0.0, True)[0]
+                if graph_wants:
+                    _capture_hs(mix.to(host.hs_buf.dtype), host.hs_buf, host.capture_index)
+                if eager_wants:
+                    callback(n_visits, mix.to(stack.dtype))
+        return num_blocks, outputs
+
+    cls._run_layer = _run_layer
+
+
+def _wrap_for(module) -> None:
+    """Wrap whatever runs ``module``: a decoder layer class, or the loop trunk for a visit slot."""
+    if isinstance(module, _VisitSlot):
+        _wrap_loop_class(type(module.loop_model))
+    else:
+        _wrap_layer_class(type(module))
+
+
 def install_hs_hosts(worker) -> Optional[HostRegistry]:
     """Install the CUDA-graph HS capture path via decoder-layer wrap."""
     _require_buffer_mode_hs()
@@ -142,7 +208,7 @@ def install_hs_hosts(worker) -> Optional[HostRegistry]:
     cfg = model.config
     text_cfg = getattr(cfg, "text_config", cfg)
     hidden_size = capture_width(text_cfg)       # hidden_size x streams for hyper-connection models
-    num_layers = int(getattr(text_cfg, "num_hidden_layers", 0))
+    num_layers = effective_layers(text_cfg) if hasattr(text_cfg, "num_hidden_layers") else 0
 
     tp_rank, tp_size = resolve_tp_coords(worker)
     shard_mode = resolve_hs_shard_mode(tp_size)
@@ -153,6 +219,8 @@ def install_hs_hosts(worker) -> Optional[HostRegistry]:
     bake_op = should_capture or symmetric
 
     worker._conf = {"hidden_size": hidden_size, "num_layers": num_layers}
+    if layer_meta(text_cfg) is not None:       # looped model: what each effective layer is
+        worker._conf["layer_meta"] = [list(m) for m in layer_meta(text_cfg)]
     worker._should_capture = should_capture
     worker._tp_rank = tp_rank
     worker._hs_capture_all_ranks = capture_all
@@ -177,10 +245,19 @@ def install_hs_hosts(worker) -> Optional[HostRegistry]:
     if not getattr(worker, "_disk_states", None):
         worker._disk_states = {}
 
-    matched = list(iter_matched_modules(model, match_layer))
+    if layer_meta(text_cfg) is not None:
+        # a looped model runs its layers more than once and never calls them as modules: one slot per effective layer
+        loop_model = loop_model_of(model, tp_size, "HS graph install")
+        loop_model._mia_hs_visit_of = visit_table(text_cfg)
+        slots = {e: _VisitSlot(loop_model, e) for e in range(num_layers)}
+        setattr(loop_model, _HS_SLOTS_ATTR, slots)
+        matched = [(f"visit.{e}", slot, e) for e, slot in slots.items()]
+    else:
+        refuse_unreachable_layers(model, "HS graph install")
+        matched = list(iter_matched_modules(model, match_layer))
+    validate_layer_matches(getattr(worker, "_mia_memory_owner", None), matched)
     if matched:
         require_adapter_for_streams(text_cfg, type(matched[0][1]), "HS graph install")
-    validate_layer_matches(getattr(worker, "_mia_memory_owner", None), matched)
     worker._mia_layer_names = [[ln + 1, name] for name, _m, ln in matched]
     if not matched:
         if getattr(worker, "_mia_memory_owner", None) is not None:
@@ -256,7 +333,7 @@ def _install_hs_buffer(worker, model, matched, num_layers, hidden_size,
             return _install_hs_sink(worker, matched, num_layers, hidden_size, cap, buf_dtype,
                                     device)
         for _name, module, _ln in matched:
-            _wrap_layer_class(type(module))
+            _wrap_for(module)
         worker._capture_aperture = None
         return None
 
@@ -322,7 +399,7 @@ def _install_hs_buffer(worker, model, matched, num_layers, hidden_size,
             _attach_sink_host(module, name, layer_num0, cap, hidden_size, buf_dtype, device,
                               sink_index, sink_active, owner)
             n_sinks += 1
-        _wrap_layer_class(type(module))
+        _wrap_for(module)
 
     if registry is not None:
         registry.assign_views()
@@ -374,7 +451,7 @@ def _install_hs_sink(worker, matched, num_layers, hidden_size, cap, buf_dtype, d
             _attach_sink_host(module, name, layer_num0, cap, hidden_size, buf_dtype, device,
                               sink_index, sink_active, owner)
             n_hosts += 1
-        _wrap_layer_class(type(module))
+        _wrap_for(module)
     sink_bytes = (sink_index.numel() * sink_index.element_size()
                   + n_hosts * hidden_size * torch.empty(0, dtype=buf_dtype).element_size())
     print(f"[graph/install_hs] TP-symmetric SINK on tp_rank {getattr(worker, '_tp_rank', '?')}: "
@@ -827,6 +904,7 @@ def install_execute_model_wrapper_hs(model_runner, worker) -> None:
             "tp_rank": int(tp_rank),
             "tp_size": _tp_size,
             "num_layers": _num_layers,
+            **({"layer_meta": worker._conf["layer_meta"]} if "layer_meta" in worker._conf else {}),
             "capture_all_ranks": bool(getattr(worker, "_hs_capture_all_ranks", False)),
         })
         header.update(_dp)
