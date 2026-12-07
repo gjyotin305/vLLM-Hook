@@ -123,6 +123,11 @@ pip install pytest                # for the check below
 
 Versions match [`requirement.txt`](requirement.txt). `pip check` flags the removed `torchcodec`; that is expected.
 
+**Nightly vLLM** (models newer than 0.32.0, e.g. Inkling-2-Mini or Qwen3.5): use
+[`requirements-nightly.txt`](requirements-nightly.txt) in place of `requirement.txt`. It pins the nightly build MIA was
+checked on (0.35.0rc1.dev358, torch 2.14.0+cu132). Serve with `MIA_ALLOW_UNTESTED_VLLM=1` and
+`--no-enable-extensible-kv-cache`.
+
 MIA registers itself as a vLLM plugin, so every vLLM engine in this environment loads it: without
 `MIA_WORKER` it installs the hidden-state capture worker (and its 4 GiB GPU buffer) in every
 engine. Keep a dedicated environment; set `VLLM_PLUGINS=''` to run stock vLLM in it.

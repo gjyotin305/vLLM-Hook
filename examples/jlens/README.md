@@ -36,9 +36,12 @@ Limits:
 All commands below were run on vLLM's nightly wheel (0.35.0rc1.dev358) on one A100-80GB. Install:
 
 ```bash
-uv pip install -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
-pip install -e . --no-deps          # this repository
+pip install -r requirements-nightly.txt   # the tested nightly build, pinned (from the repository root)
+pip uninstall -y torchcodec
+pip install -e . --no-deps                # this repository
 ```
+
+[`requirements-nightly.txt`](../../requirements-nightly.txt) says how to float to the latest nightly instead.
 
 MIA is pinned to vLLM 0.32.0 and refuses any other version unless `MIA_ALLOW_UNTESTED_VLLM=1`. On the nightly, also
 pass `--no-enable-extensible-kv-cache`: it sizes the KV cache after warm-up, which clashes with MIA's reserved memory.

@@ -1,0 +1,28 @@
+# vLLM nightly: what unreleased models need (Inkling-2-Mini, Qwen3.5-9B, gpt-oss-20b with the Jacobian lens).
+# Pinned to the build every nightly check ran on: vLLM 0.35.0rc1.dev358 (commit b338d2085), torch 2.14.0+cu132,
+# Python 3.12, Linux x86_64. MIA's validated release stays in requirement.txt (vLLM 0.32.0).
+#
+#   pip install -r requirements-nightly.txt
+#   pip uninstall -y torchcodec
+#   pip install -e . --no-deps
+#
+# Serve with MIA_ALLOW_UNTESTED_VLLM=1 (MIA refuses any vLLM but 0.32.0 without it) and --no-enable-extensible-kv-cache.
+# The nightly index keeps only the latest build; this commit's wheel stays at the per-commit index below. To float to
+# the latest nightly instead: uv pip install -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
+--extra-index-url https://wheels.vllm.ai/b338d2085f78c39e0085b80daf79ba70f7021fc0
+--extra-index-url https://download.pytorch.org/whl/cu132
+vllm==0.35.0rc1.dev358+gb338d2085
+torch==2.14.0+cu132
+triton==3.8.0
+flashinfer-python==0.7.6.post1
+transformers==5.25.1
+tokenizers==0.23.3
+huggingface_hub==2.6.0
+numpy==2.3.5
+safetensors==0.8.0
+zstandard==0.26.0
+xgrammar==0.2.9
+# tokenizers that ship their own code (Qwen4)
+tiktoken==0.14.0
+sentencepiece==0.2.3
+openai==3.65.0
