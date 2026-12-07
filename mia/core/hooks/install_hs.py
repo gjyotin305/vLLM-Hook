@@ -31,6 +31,7 @@ from mia.core.hooks.install import (
     predict_capture_write_shape,
 )
 from mia.core.runtime.model_backend import refuse_transformers_backend
+from mia.core.runtime.stream_layout import capture_width, layer_state_fn, require_adapter_for_streams
 from mia.errors import MiaConfigurationError, MiaSizingError
 from mia.core.runner import StepView
 from mia.workers._common import iter_matched_modules
@@ -96,13 +97,18 @@ def _wrap_layer_class(cls: type) -> None:
         return
     orig_forward = cls.forward
     _WRAPPED_LAYER_CLASSES[cls] = orig_forward
+    state_fn = layer_state_fn(cls)       # None: the layer returns (hidden, residual) and the state is their sum
 
     def make_wrapped(orig_fwd):
         def wrapped(self, *args, **kwargs):
             out = orig_fwd(self, *args, **kwargs)
             host = getattr(self, _HS_HOST_ATTR, None)
             if host is not None and host.do_capture:
-                if (isinstance(out, tuple) and len(out) >= 2
+                if state_fn is not None:
+                    h = state_fn(self, out)
+                    torch.ops.mia.capture_hs(
+                        h, h, host.hs_buf, host.capture_index, 0)
+                elif (isinstance(out, tuple) and len(out) >= 2
                         and isinstance(out[0], torch.Tensor)
                         and isinstance(out[1], torch.Tensor)):
                     torch.ops.mia.capture_hs(
@@ -135,7 +141,7 @@ def install_hs_hosts(worker) -> Optional[HostRegistry]:
 
     cfg = model.config
     text_cfg = getattr(cfg, "text_config", cfg)
-    hidden_size = int(getattr(text_cfg, "hidden_size"))
+    hidden_size = capture_width(text_cfg)       # hidden_size x streams for hyper-connection models
     num_layers = int(getattr(text_cfg, "num_hidden_layers", 0))
 
     tp_rank, tp_size = resolve_tp_coords(worker)
@@ -172,6 +178,8 @@ def install_hs_hosts(worker) -> Optional[HostRegistry]:
         worker._disk_states = {}
 
     matched = list(iter_matched_modules(model, match_layer))
+    if matched:
+        require_adapter_for_streams(text_cfg, type(matched[0][1]), "HS graph install")
     validate_layer_matches(getattr(worker, "_mia_memory_owner", None), matched)
     worker._mia_layer_names = [[ln + 1, name] for name, _m, ln in matched]
     if not matched:

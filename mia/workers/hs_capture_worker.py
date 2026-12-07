@@ -132,6 +132,7 @@ class HSCaptureWorker:
         # lazy: keep mia.core.runtime out of import mia
         from mia.core.runtime.model_backend import refuse_transformers_backend
         refuse_transformers_backend(model, "HS install_hooks")
+        from mia.core.runtime.stream_layout import capture_width, layer_state_fn, require_adapter_for_streams
         from mia.core.runtime.tp_shard import refuse_pipeline_parallel, resolve_tp_coords
         refuse_pipeline_parallel(getattr(self.parallel_config, "pipeline_parallel_size", 1),
                                  "HS install_hooks")
@@ -149,7 +150,7 @@ class HSCaptureWorker:
 
         cfg = model.config
         text_cfg = getattr(cfg, "text_config", cfg)
-        hidden_size = int(getattr(text_cfg, "hidden_size"))
+        hidden_size = capture_width(text_cfg)       # hidden_size x streams for hyper-connection models
         num_layers = int(getattr(text_cfg, "num_hidden_layers", 0))
         self._conf = {"hidden_size": hidden_size, "num_layers": num_layers}
 
@@ -188,7 +189,7 @@ class HSCaptureWorker:
                 })
             return entries
 
-        def hs_hook(output, module_name, layer_num):
+        def hs_hook(output, module_name, layer_num, module):
             if not self._should_capture:
                 return None
 
@@ -229,7 +230,10 @@ class HSCaptureWorker:
 
             last_indices = self._batch_cache_qsl
 
-            if isinstance(output, tuple) and len(output) == 2 and isinstance(output[1], torch.Tensor):
+            state_fn = layer_state_fn(type(module))
+            if state_fn is not None:
+                hidden = state_fn(module, output)
+            elif isinstance(output, tuple) and len(output) == 2 and isinstance(output[1], torch.Tensor):
                 hidden = output[0] + output[1]
             elif isinstance(output, tuple):
                 hidden = output[0]
@@ -272,8 +276,10 @@ class HSCaptureWorker:
         self._hooks = []
         matched = []
         for name, module, layer_num in iter_matched_modules(model, match_layer):
+            if not matched:
+                require_adapter_for_streams(text_cfg, type(module), "HS install_hooks")
             hook = module.register_forward_hook(
-                lambda m, i, o, n=name, ln=layer_num+1: hs_hook(o, n, ln)
+                lambda m, i, o, n=name, ln=layer_num+1: hs_hook(o, n, ln, m)
             )
             self._hooks.append(hook)
             matched.append(name)

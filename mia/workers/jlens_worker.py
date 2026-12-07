@@ -111,6 +111,11 @@ class JLensWorker(HSCaptureWorker):
         model = self.model_runner.model
         cfg = model.config
         text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else getattr(cfg, "text_config", cfg)
+        from mia.core.runtime.stream_layout import streams_per_token
+        if streams_per_token(text_cfg) > 1:
+            raise MiaConfigurationError(
+                f"MIA_WORKER=jlens does not support models with {streams_per_token(text_cfg)} residual streams per token yet: "
+                "the lens is trained on one stream and needs the model's own collapse of the streams first.")
         d_model = int(text_cfg.hidden_size)
         n_layers = int(text_cfg.num_hidden_layers)
         path = resolve_lens_path(spec, os.environ.get(JLENS_REVISION_ENV))

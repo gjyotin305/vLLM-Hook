@@ -8,6 +8,7 @@ import os
 
 from mia.errors import MiaConfigurationError, MiaSizingError
 from mia.core.aperture.aperture_sizing import DEFAULT_APERTURE_GPU_BYTES
+from mia.core.runtime.stream_layout import capture_width
 from mia.core.runtime.tp_shard import (hs_rows_for_mode, qk_layer_shards, resolve_hs_shard_mode,
                                        text_layer_geometry, text_layer_kv_sources)
 
@@ -88,7 +89,7 @@ def build_memory_plan(config, worker_kind: str, *, total_bytes: int, tp_rank: in
     if int(getattr(pc, 'pipeline_parallel_size', 1)) != 1:
         raise MiaConfigurationError('MIA memory planning requires pipeline_parallel_size=1')
     tc = mc.hf_text_config
-    n, h = int(tc.num_hidden_layers), int(tc.hidden_size)
+    n, h = int(tc.num_hidden_layers), capture_width(tc)   # hidden_size x streams for hyper-connection models
     cap = int(config.scheduler_config.max_num_batched_tokens)
     tp = int(pc.tensor_parallel_size)
     dtype = str(mc.dtype).removeprefix('torch.')

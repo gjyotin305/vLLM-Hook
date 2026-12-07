@@ -78,6 +78,7 @@ from mia.core.delivery.delivery_route import (
     run_filter,
 )
 from mia.core.delivery import jlens_route
+from mia.core.runtime.stream_layout import capture_width
 from mia.core.delivery.delivery_router import RouteDecision, decide_route
 from mia.core.delivery.delivery_selector import DP_SIZE_ENV, STAMP_ENV
 from mia.core.aperture.aperture_reader import load_qk_aperture_tp
@@ -1615,7 +1616,7 @@ def _emit_capture_evidence(engine, output, extra, wants_hs, wants_qk, gen_tokens
             mode = extra.get("hs_mode", "all_tokens")
             tokens = (prefill_tok + decode_tok) if mode == "all_tokens" \
                 else ((1 if prefill_tok else 0) + decode_tok)
-            bpt = int(getattr(tc, "hidden_size")) * elt
+            bpt = capture_width(tc) * elt
             if n_layers > 0:
                 PROF.incr("hook.fire.hs", n_layers)
                 if tokens > 0:
